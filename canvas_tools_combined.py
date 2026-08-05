@@ -323,13 +323,13 @@ def get_admin_courses(
                     session,
                     f"{api_base}/accounts/{account['id']}/courses",
                     params=[
-                        ("enrollment_term_id", term_id),
-                        ("state[]", "available"),
-                        ("state[]", "completed"),
-                        ("include[]", "term"),
-                        ("include[]", "teachers"),
-                        ("per_page", 100),
-                    ],
+                    ("enrollment_term_id", term_id),
+                    ("state[]", "all"),
+                    ("include[]", "term"),
+                    ("include[]", "teachers"),
+                    ("include[]", "concluded"),
+                    ("per_page", 100),
+                ],
                 )
                 for course in account_courses:
                     course_id = str(course.get("id"))

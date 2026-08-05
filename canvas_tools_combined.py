@@ -273,7 +273,7 @@ def get_terms(session: requests.Session, api_base: str, root_account_id: str) ->
     terms: list[dict[str, Any]] = []
     next_url: str | None = f"{api_base}/accounts/{root_account_id}/terms"
     params: list[tuple[str, Any]] | None = [
-        ("workflow_state[]", "active"),
+        ("workflow_state[]", "all"),
         ("include[]", "course_count"),
         ("per_page", 100),
     ]
@@ -323,13 +323,11 @@ def get_admin_courses(
                     session,
                     f"{api_base}/accounts/{account['id']}/courses",
                     params=[
-                    ("enrollment_term_id", term_id),
-                    ("state[]", "all"),
-                    ("include[]", "term"),
-                    ("include[]", "teachers"),
-                    ("include[]", "concluded"),
-                    ("per_page", 100),
-                ],
+                        ("enrollment_term_id", term_id),
+                        ("include[]", "term"),
+                        ("include[]", "teachers"),
+                        ("per_page", 100),
+                    ],
                 )
                 for course in account_courses:
                     course_id = str(course.get("id"))
@@ -675,6 +673,38 @@ with admin_tab:
                         admin_session, admin_api_base, accounts, selected_term_ids
                     )
                     st.info(f"Found {len(courses):,} courses across {len(selected_term_ids)} term(s).")
+                    if courses:
+                        course_inventory = pd.DataFrame(
+                            {
+                                "Course ID": [
+                                    course.get("id")
+                                    for course in courses
+                                ],
+                                "Course": [
+                                    course.get("name")
+                                    for course in courses
+                                ],
+                                "Term ID": [
+                                    (course.get("term") or {}).get("id")
+                                    or course.get("enrollment_term_id")
+                                    for course in courses
+                                ],
+                                "Term": [
+                                    (course.get("term") or {}).get("name")
+                                    for course in courses
+                                ],
+                                "Course State": [
+                                    course.get("workflow_state")
+                                    for course in courses
+                                ],
+                            }
+                        )
+
+                        with st.expander("Courses found before rubric extraction"):
+                            st.dataframe(
+                                course_inventory,
+                                use_container_width=True
+                            )
                     result, extraction_errors = extract_rubric_rows(
                         admin_session,
                         admin_api_base,

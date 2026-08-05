@@ -18,7 +18,6 @@ import requests
 import streamlit as st
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from pathlib import Path
 
 
 
@@ -470,10 +469,11 @@ def show_rubric_results(session_key: str, prefix: str) -> None:
 
 
 # -----------------------------------------------------------------------------
-# Branding and login
+# Instructions download and login
 # -----------------------------------------------------------------------------
 with st.sidebar:
-    pdf_path = Path("Canvas_Rubric_Instructions.pdf")
+    pdf_path = APP_DIR / "Canvas_Rubric_Instructions.pdf"
+
     if pdf_path.exists():
         st.download_button(
             "Download Canvas Rubric Instructions",
@@ -481,16 +481,6 @@ with st.sidebar:
             file_name=pdf_path.name,
             mime="application/pdf",
         )
-
-image_path = Path("COED.PNG")
-if image_path.exists():
-    st.image(str(image_path), width=300)
-st.title("Canvas Rubric Scraper & Comments Exporter")
-st.markdown(
-    "<h5 style='color: gray;'>This Program is the Property of Mark A. Perkins, Ph.D.</h5>",
-    unsafe_allow_html=True,
-)
-
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
 

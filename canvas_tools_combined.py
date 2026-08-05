@@ -19,19 +19,7 @@ import streamlit as st
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-
-
 st.set_page_config(page_title="Canvas Tools", layout="wide")
-
-APP_DIR = Path(__file__).resolve().parent
-LOGO_PATH = APP_DIR / "COED.PNG"
-
-st.image(str(LOGO_PATH), width=300)
-st.title("Canvas Tools")
-st.markdown(
-    "<h5 style='color: gray;'>This Program is the Property of Mark A. Perkins, Ph.D.</h5>",
-    unsafe_allow_html=True
-)
 
 # -----------------------------------------------------------------------------
 # General helpers
@@ -193,24 +181,8 @@ def extract_rubric_rows(
     for index, course in enumerate(courses, start=1):
         course_id = str(course.get("id"))
         course_name = course.get("name") or course.get("course_code") or course_id
-
-        
-        assignments = get_assignments(session, api_base, course_id)
-
-        st.write(
-                f"{course_name}: "
-                   f"{len(assignments)} assignments"
-        )
-
-        status.markdown(
-            f"**Processing course {index:,} of {len(courses):,}:** "
-            f"{course_name}"
-        )
-
-        progress.progress(
-            index / max(len(courses), 1),
-            text=f"{index:,}/{len(courses):,} courses processed"
-        )
+        status.text(f"Course {index:,}/{len(courses):,} — {course_name}")
+        progress.progress(index / max(len(courses), 1))
 
         try:
             instructors, instructor_ids = instructor_text(course)
@@ -289,7 +261,7 @@ def get_terms(session: requests.Session, api_base: str, root_account_id: str) ->
     terms: list[dict[str, Any]] = []
     next_url: str | None = f"{api_base}/accounts/{root_account_id}/terms"
     params: list[tuple[str, Any]] | None = [
-        ("workflow_state[]", "all"),
+        ("workflow_state[]", "active"),
         ("include[]", "course_count"),
         ("per_page", 100),
     ]
@@ -340,6 +312,8 @@ def get_admin_courses(
                     f"{api_base}/accounts/{account['id']}/courses",
                     params=[
                         ("enrollment_term_id", term_id),
+                        ("state[]", "available"),
+                        ("state[]", "completed"),
                         ("include[]", "term"),
                         ("include[]", "teachers"),
                         ("per_page", 100),
@@ -483,11 +457,10 @@ def show_rubric_results(session_key: str, prefix: str) -> None:
 
 
 # -----------------------------------------------------------------------------
-# Instructions download and login
+# Branding and login
 # -----------------------------------------------------------------------------
 with st.sidebar:
-    pdf_path = APP_DIR / "Canvas_Rubric_Instructions.pdf"
-
+    pdf_path = Path("Canvas_Rubric_Instructions.pdf")
     if pdf_path.exists():
         st.download_button(
             "Download Canvas Rubric Instructions",
@@ -495,6 +468,16 @@ with st.sidebar:
             file_name=pdf_path.name,
             mime="application/pdf",
         )
+
+image_path = Path("COED.PNG")
+if image_path.exists():
+    st.image(str(image_path), width=300)
+st.title("Canvas Rubric Scraper & Comments Exporter")
+st.markdown(
+    "<h5 style='color: gray;'>This Program is the Property of Mark A. Perkins, Ph.D.</h5>",
+    unsafe_allow_html=True,
+)
+
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
 
@@ -580,71 +563,11 @@ with instructor_tab:
 # -----------------------------------------------------------------------------
 with admin_tab:
     st.subheader("Admin-level multi-term rubric pull")
-    st.caption(
-        "Upload the same Token / URL / Institution CSV used by the instructor tab. "
-        "The admin token determines which account scopes are available."
-    )
-
-    admin_token_file = st.file_uploader(
-        "Upload CSV with Token, URL, Institution",
-        type=["csv"],
-        key="admin_token_file",
-    )
-
-    admin_canvas_url = ""
-    admin_token = ""
-    institution = "UCCS College of Education"
-
-    if admin_token_file is not None:
-        try:
-            admin_tokens_df = pd.read_csv(admin_token_file)
-            required_columns = {"Token", "URL"}
-            missing_columns = required_columns.difference(admin_tokens_df.columns)
-            if missing_columns:
-                raise ValueError(
-                    "CSV is missing required column(s): "
-                    + ", ".join(sorted(missing_columns))
-                )
-
-            admin_tokens_df = (
-                admin_tokens_df
-                .dropna(subset=["Token", "URL"])
-                .drop_duplicates(subset=["Token", "URL"])
-                .reset_index(drop=True)
-            )
-            admin_tokens = admin_tokens_df.to_dict("records")
-
-            if not admin_tokens:
-                st.warning("The uploaded CSV does not contain any usable token rows.")
-            else:
-                selected_admin_index = st.selectbox(
-                    "Select admin credential row",
-                    range(len(admin_tokens)),
-                    format_func=lambda idx: (
-                        str(admin_tokens[idx].get("Institution") or "UCCS College of Education")
-                        + " — "
-                        + str(admin_tokens[idx].get("URL") or "")
-                    ),
-                    key="selected_admin_token_row",
-                )
-                admin_record = admin_tokens[selected_admin_index]
-                admin_canvas_url = str(admin_record.get("URL") or "").strip()
-                admin_token = str(admin_record.get("Token") or "").strip()
-                institution = str(
-                    admin_record.get("Institution") or "UCCS College of Education"
-                ).strip()
-                st.success(f"Admin credentials loaded for {institution}.")
-        except Exception as exc:
-            st.error(f"Could not read admin token CSV: {exc}")
-
     col_a, col_b = st.columns(2)
     with col_a:
-        st.text_input(
-            "Institution label",
-            value=institution,
-            disabled=True,
-            key="admin_institution_display",
-        )
+        admin_canvas_url = st.text_input("Canvas URL", value="https://canvas.uccs.edu", key="admin_canvas_url")
+        admin_token = st.text_input("Admin access token", type="password", key="admin_token")
+        institution = st.text_input("Institution label", value="UCCS", key="admin_institution")
     with col_b:
         root_account_id = st.text_input("Root account ID for terms", value="1", key="root_account_id")
         include_subaccounts = st.checkbox("Include descendant subaccounts", value=True)
@@ -656,19 +579,11 @@ with admin_tab:
             manageable = get_manageable_accounts(admin_session, admin_api_base)
             manageable_by_id = {str(a["id"]): a for a in manageable}
             account_ids = sorted(manageable_by_id, key=lambda x: (manageable_by_id[x].get("name") or "", x))
-            default_account_ids = [
-                account_id
-                for account_id in ("72", "183")
-                if account_id in account_ids
-            ]
-
-            selected_account_ids = st.multiselect(
-                "Account scopes",
+            selected_account_id = st.selectbox(
+                "Account scope",
                 account_ids,
-                default=default_account_ids,
-                format_func=lambda account_id: (
-                    f"{manageable_by_id[account_id].get('name')} [{account_id}]"
-                ),
+                format_func=lambda account_id: f"{manageable_by_id[account_id].get('name')} [{account_id}]",
+                index=account_ids.index("72") if "72" in account_ids else 0,
             )
             terms = sorted(
                 get_terms(admin_session, admin_api_base, root_account_id.strip()),
@@ -696,43 +611,7 @@ with admin_tab:
                     courses, listing_errors = get_admin_courses(
                         admin_session, admin_api_base, accounts, selected_term_ids
                     )
-                    st.info(
-                        f"Found {len(courses):,} courses across "
-                        f"{len(selected_term_ids)} term(s) and "
-                        f"{len(selected_account_ids)} account scope(s)."
-                    )
-                    if courses:
-                        course_inventory = pd.DataFrame(
-                            {
-                                "Course ID": [
-                                    course.get("id")
-                                    for course in courses
-                                ],
-                                "Course": [
-                                    course.get("name")
-                                    for course in courses
-                                ],
-                                "Term ID": [
-                                    (course.get("term") or {}).get("id")
-                                    or course.get("enrollment_term_id")
-                                    for course in courses
-                                ],
-                                "Term": [
-                                    (course.get("term") or {}).get("name")
-                                    for course in courses
-                                ],
-                                "Course State": [
-                                    course.get("workflow_state")
-                                    for course in courses
-                                ],
-                            }
-                        )
-
-                        with st.expander("Courses found before rubric extraction"):
-                            st.dataframe(
-                                course_inventory,
-                                use_container_width=True
-                            )
+                    st.info(f"Found {len(courses):,} courses across {len(selected_term_ids)} term(s).")
                     result, extraction_errors = extract_rubric_rows(
                         admin_session,
                         admin_api_base,

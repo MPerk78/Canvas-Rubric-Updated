@@ -656,11 +656,19 @@ with admin_tab:
             manageable = get_manageable_accounts(admin_session, admin_api_base)
             manageable_by_id = {str(a["id"]): a for a in manageable}
             account_ids = sorted(manageable_by_id, key=lambda x: (manageable_by_id[x].get("name") or "", x))
-            selected_account_id = st.selectbox(
-                "Account scope",
+            default_account_ids = [
+                account_id
+                for account_id in ("72", "183")
+                if account_id in account_ids
+            ]
+
+            selected_account_ids = st.multiselect(
+                "Account scopes",
                 account_ids,
-                format_func=lambda account_id: f"{manageable_by_id[account_id].get('name')} [{account_id}]",
-                index=account_ids.index("72") if "72" in account_ids else 0,
+                default=default_account_ids,
+                format_func=lambda account_id: (
+                    f"{manageable_by_id[account_id].get('name')} [{account_id}]"
+                ),
             )
             terms = sorted(
                 get_terms(admin_session, admin_api_base, root_account_id.strip()),
@@ -688,7 +696,11 @@ with admin_tab:
                     courses, listing_errors = get_admin_courses(
                         admin_session, admin_api_base, accounts, selected_term_ids
                     )
-                    st.info(f"Found {len(courses):,} courses across {len(selected_term_ids)} term(s).")
+                    st.info(
+                        f"Found {len(courses):,} courses across "
+                        f"{len(selected_term_ids)} term(s) and "
+                        f"{len(selected_account_ids)} account scope(s)."
+                    )
                     if courses:
                         course_inventory = pd.DataFrame(
                             {

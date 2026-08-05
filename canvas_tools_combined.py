@@ -193,8 +193,24 @@ def extract_rubric_rows(
     for index, course in enumerate(courses, start=1):
         course_id = str(course.get("id"))
         course_name = course.get("name") or course.get("course_code") or course_id
-        status.text(f"Course {index:,}/{len(courses):,} — {course_name}")
-        progress.progress(index / max(len(courses), 1))
+
+        
+        assignments = get_assignments(session, api_base, course_id)
+
+        st.write(
+                f"{course_name}: "
+                   f"{len(assignments)} assignments"
+        )
+
+        status.markdown(
+            f"**Processing course {index:,} of {len(courses):,}:** "
+            f"{course_name}"
+        )
+
+        progress.progress(
+            index / max(len(courses), 1),
+            text=f"{index:,}/{len(courses):,} courses processed"
+        )
 
         try:
             instructors, instructor_ids = instructor_text(course)

@@ -34,7 +34,7 @@ if LOGO_PATH.exists():
 
 st.title("Canvas Tools")
 st.markdown(
-    "<h5 style='color: gray;'>This Program is the Property of Mark A. Perkins, Ph.D.</h5>",
+    "<h5 style='color: gray;'>This Program is hosted by The University of Colorado Colorado Springs</h5>",
     unsafe_allow_html=True,
 )
 

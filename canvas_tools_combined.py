@@ -394,11 +394,26 @@ def get_manageable_accounts(
     session: requests.Session,
     api_base: str,
 ) -> list[dict[str, Any]]:
+    """Return Canvas accounts/subaccounts available to the current admin token."""
     return paginated_get(
         session,
-        f"{api_base}/manageable_accounts",
+        f"{api_base}/accounts",
         params={"per_page": 100},
     )
+
+
+def detect_root_account_id(accounts: Iterable[dict[str, Any]]) -> str | None:
+    """Return the unique Canvas root_account_id exposed by the admin account list."""
+    root_ids = {
+        str(account.get("root_account_id"))
+        for account in accounts
+        if account.get("root_account_id") is not None
+    }
+
+    if len(root_ids) == 1:
+        return next(iter(root_ids))
+
+    return None
 
 
 def get_account_scope(
@@ -828,7 +843,7 @@ with admin_tab:
 
     admin_canvas_url = ""
     admin_token = ""
-    institution = "UCCS College of Education"
+    institution = "Canvas Institution"
 
     if admin_token_file is not None:
         try:
@@ -843,7 +858,7 @@ with admin_tab:
                     format_func=lambda index: (
                         str(
                             admin_tokens[index].get("Institution")
-                            or "UCCS College of Education"
+                            or "Canvas Institution"
                         )
                         + " — "
                         + str(admin_tokens[index].get("URL") or "")
@@ -856,38 +871,37 @@ with admin_tab:
                 admin_token = str(admin_record.get("Token") or "").strip()
                 institution = str(
                     admin_record.get("Institution")
-                    or "UCCS College of Education"
+                    or "Canvas Institution"
                 ).strip()
                 st.success(f"Admin credentials loaded for {institution}.")
 
         except Exception as exc:
             st.error(f"Could not read admin token CSV: {exc}")
 
-    column_a, column_b = st.columns(2)
-    with column_a:
-        st.text_input(
-            "Institution label",
-            value=institution,
-            disabled=True,
-            key="admin_institution_display",
-        )
-    with column_b:
-        root_account_id = st.text_input(
-            "Root account ID for terms",
-            value="1",
-            key="root_account_id",
-        )
-        include_subaccounts = st.checkbox(
-            "Include descendant subaccounts",
-            value=True,
-        )
+    st.text_input(
+        "Institution label",
+        value=institution,
+        disabled=True,
+        key="admin_institution_display",
+    )
+    include_subaccounts = st.checkbox(
+        "Include descendant subaccounts",
+        value=True,
+    )
 
-    if admin_canvas_url and admin_token and root_account_id:
+    if admin_canvas_url and admin_token:
         try:
             admin_api_base = normalize_api_base(admin_canvas_url)
             admin_session = build_session(admin_token)
 
             manageable = get_manageable_accounts(admin_session, admin_api_base)
+            if not manageable:
+                st.warning(
+                    "Canvas authenticated successfully, but no administrative account "
+                    "scopes were returned for this token."
+                )
+                st.stop()
+
             manageable_by_id = {str(account["id"]): account for account in manageable}
             account_ids = sorted(
                 manageable_by_id,
@@ -897,23 +911,38 @@ with admin_tab:
                 ),
             )
 
-            default_account_ids = [
-                account_id
-                for account_id in ("72", "183")
-                if account_id in account_ids
-            ]
+            root_account_id = detect_root_account_id(manageable)
+            if root_account_id is None:
+                st.warning(
+                    "Canvas returned administrative accounts, but the app could not "
+                    "determine one unique root account ID from them."
+                )
+                root_account_id = st.text_input(
+                    "Root account ID for terms",
+                    value="",
+                    key="root_account_id_fallback",
+                ).strip()
+            else:
+                st.success(f"Canvas root account detected automatically: {root_account_id}")
 
             selected_account_ids = st.multiselect(
                 "Account scopes",
                 account_ids,
-                default=default_account_ids,
                 format_func=lambda account_id: (
                     f"{manageable_by_id[account_id].get('name')} [{account_id}]"
                 ),
+                help=(
+                    "Select the college, school, department, or other Canvas account "
+                    "scope you want to analyze. Descendants can be included automatically."
+                ),
             )
 
+            if not root_account_id:
+                st.info("Enter a root account ID above to load enrollment terms.")
+                st.stop()
+
             terms = sorted(
-                get_terms(admin_session, admin_api_base, root_account_id.strip()),
+                get_terms(admin_session, admin_api_base, root_account_id),
                 key=lambda term: (
                     term.get("start_at") or "",
                     term.get("name") or "",

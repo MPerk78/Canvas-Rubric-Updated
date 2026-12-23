@@ -6,6 +6,7 @@ Run with:
 from __future__ import annotations
 
 import io
+import hashlib
 import re
 import time
 from datetime import datetime
@@ -1057,6 +1058,206 @@ with admin_tab:
 
 
 # -----------------------------------------------------------------------------
+# Comments extraction helpers
+# -----------------------------------------------------------------------------
+COMMENT_COLUMNS = [
+    "Institution", "Year", "Term", "Course ID", "Course Code", "Course",
+    "Instructor ID", "Instructor", "Assignment ID", "Assignment",
+    "student_id", "author_id", "role", "comment_id", "created_at",
+    "has_attachment", "has_media", "raw_comment", "cleaned_comment",
+]
+
+
+def extract_comment_rows(session, api_base, courses, institution, status, progress):
+    """Read each assignment once; distinguish empty assignments from failed requests."""
+    courses = list({str(c["id"]): c for c in courses}.values())
+    rows, inventory, errors = [], [], []
+    stats = {
+        "Courses selected": len(courses),
+        "Courses processed": 0,
+        "Course assignment listings failed": 0,
+        "Assignments found": 0,
+        "Assignments checked": 0,
+        "Assignments with comments": 0,
+        "Assignments without comments": 0,
+        "Assignment checks failed": 0,
+        "Courses with comments": 0,
+        "Comments extracted": 0,
+    }
+
+    def record_error(context, stage, exc):
+        errors.append({**context, "Stage": stage, "Error": str(exc)})
+
+    for index, course in enumerate(courses, 1):
+        course_id = str(course["id"])
+        season, academic_year = term_year_from_course(course)
+        teacher_names, teacher_ids = instructor_text(course)
+        context = {
+            "Institution": institution,
+            "Year": academic_year,
+            "Term": (course.get("term") or {}).get("name") or season,
+            "Course ID": course_id,
+            "Course Code": course.get("course_code"),
+            "Course": course.get("name"),
+            "Instructor ID": teacher_ids,
+            "Instructor": teacher_names,
+        }
+        course_label = context["Course"] or course_id
+        status.markdown(f"**Course {index:,}/{len(courses):,}:** {course_label}")
+        course_start = len(rows)
+
+        try:
+            assignments = paginated_get(
+                session, f"{api_base}/courses/{course_id}/assignments",
+                params={"per_page": 100},
+            )
+        except Exception as exc:
+            stats["Course assignment listings failed"] += 1
+            record_error(context, "assignment listing", exc)
+            progress.progress(index / max(len(courses), 1))
+            continue
+
+        stats["Courses processed"] += 1
+        assignments = list({str(a["id"]): a for a in assignments}.values())
+        stats["Assignments found"] += len(assignments)
+        student_ids, student_names = set(), set()
+        instructor_ids = set(teacher_ids.split(", ")) - {""}
+
+        # Load rosters once per course, not once per assignment.
+        if assignments:
+            for enrollment_type in ("StudentEnrollment", "TeacherEnrollment", "TaEnrollment"):
+                try:
+                    enrollments = paginated_get(
+                        session, f"{api_base}/courses/{course_id}/enrollments",
+                        params=[("type[]", enrollment_type), ("per_page", 100)],
+                    )
+                    for enrollment in enrollments:
+                        user = enrollment.get("user") or {}
+                        user_id = user.get("id") or enrollment.get("user_id")
+                        if enrollment_type == "StudentEnrollment":
+                            if user_id is not None:
+                                student_ids.add(str(user_id))
+                            name = user.get("name")
+                            if name:
+                                student_names.add(name)
+                                student_names.update(name.split())
+                        elif user_id is not None:
+                            instructor_ids.add(str(user_id))
+                except Exception as exc:
+                    record_error(context, f"{enrollment_type} roster", exc)
+
+        # Preserve the existing name-cleaning behavior, but match whole words
+        # and compile once per course. This is not guaranteed de-identification.
+        name_pattern = (
+            re.compile(
+                r"(?<!\w)(?:" + "|".join(
+                    re.escape(name) for name in sorted(student_names, key=lambda x: (-len(x), x))
+                ) + r")(?!\w)", re.IGNORECASE,
+            ) if student_names else None
+        )
+
+        for assignment_index, assignment in enumerate(assignments, 1):
+            assignment_id = str(assignment["id"])
+            assignment_context = {
+                **context,
+                "Assignment ID": assignment_id,
+                "Assignment": assignment.get("name"),
+            }
+            status.markdown(
+                f"**Course {index:,}/{len(courses):,}:** {course_label} — "
+                f"assignment {assignment_index:,}/{len(assignments):,}"
+            )
+            assignment_rows = []
+            try:
+                submissions = paginated_get(
+                    session,
+                    f"{api_base}/courses/{course_id}/assignments/{assignment_id}/submissions",
+                    params=[
+                        ("include[]", "submission_comments"),
+                        ("student_ids[]", "all"),
+                        ("per_page", 100),
+                    ],
+                )
+                for submission in submissions:
+                    student_id = submission.get("user_id")
+                    for comment in submission.get("submission_comments") or []:
+                        raw = comment.get("comment") or ""
+                        has_attachment = bool(comment.get("attachments"))
+                        has_media = bool(comment.get("media_comment"))
+                        # Keep attachment/media-only comments as records too.
+                        if not raw.strip() and not has_attachment and not has_media:
+                            continue
+                        author_id = comment.get("author_id")
+                        author_key = str(author_id) if author_id is not None else None
+                        if author_key in instructor_ids:
+                            role = "Instructor"
+                        elif author_key in student_ids or (
+                            author_id is not None and str(student_id) == author_key
+                        ):
+                            role = "Student"
+                        else:
+                            role = "Unknown"
+                        assignment_rows.append({
+                            **assignment_context,
+                            "student_id": student_id,
+                            "author_id": author_id,
+                            "role": role,
+                            "comment_id": comment.get("id"),
+                            "created_at": comment.get("created_at"),
+                            "has_attachment": has_attachment,
+                            "has_media": has_media,
+                            "raw_comment": raw,
+                            "cleaned_comment": name_pattern.sub("STUDENT", raw) if name_pattern else raw,
+                        })
+                rows.extend(assignment_rows)
+                stats["Assignments checked"] += 1
+                if assignment_rows:
+                    stats["Assignments with comments"] += 1
+                    result = "Comments found"
+                else:
+                    stats["Assignments without comments"] += 1
+                    result = "No comments found"
+                count = len(assignment_rows)
+            except Exception as exc:
+                stats["Assignment checks failed"] += 1
+                record_error(assignment_context, "submission comments", exc)
+                result, count = "Check failed", None
+
+            inventory.append({**assignment_context, "Status": result, "Comments": count})
+            progress.progress(
+                ((index - 1) + assignment_index / max(len(assignments), 1)) / max(len(courses), 1)
+            )
+
+        if len(rows) > course_start:
+            stats["Courses with comments"] += 1
+        progress.progress(index / max(len(courses), 1))
+
+    stats["Comments extracted"] = len(rows)
+    return (
+        pd.DataFrame(rows, columns=COMMENT_COLUMNS),
+        pd.DataFrame(inventory),
+        pd.DataFrame(errors),
+        pd.DataFrame(list(stats.items()), columns=["Metric", "Count"]),
+    )
+
+
+def comments_excel_bytes(sheets):
+    """Write untrusted comment text as literal spreadsheet strings."""
+    try:
+        import xlsxwriter  # noqa: F401
+    except ImportError:
+        return None
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(
+        buffer, engine="xlsxwriter",
+        engine_kwargs={"options": {"strings_to_formulas": False, "strings_to_urls": False}},
+    ) as writer:
+        for sheet_name, frame in sheets.items():
+            frame.to_excel(writer, sheet_name=sheet_name[:31], index=False)
+    return buffer.getvalue()
+
+
+# -----------------------------------------------------------------------------
 # Comments tab
 # -----------------------------------------------------------------------------
 with comments_tab:
@@ -1078,6 +1279,7 @@ with comments_tab:
                 selected_index = st.selectbox(
                     "Institution",
                     range(len(comments_tokens)),
+                    key="comments_institution",
                     format_func=lambda index: comments_tokens[index].get(
                         "Institution",
                         "Unknown",
@@ -1087,6 +1289,25 @@ with comments_tab:
                 record = comments_tokens[selected_index]
                 comments_session = build_session(str(record["Token"]))
                 comments_api_base = normalize_api_base(str(record["URL"]))
+                institution_label = str(record.get("Institution") or "Unknown")
+
+                credential_key = (
+                    hashlib.sha256(str(record["Token"]).encode()).hexdigest(),
+                    comments_api_base,
+                )
+                # Keep course discovery in this user's session, not a shared cache.
+                cache = st.session_state.get("comments_discovery")
+                if cache is None or cache["credential"] != credential_key:
+                    cache = {"credential": credential_key, "data": {}}
+                    st.session_state.comments_discovery = cache
+                if st.button("Refresh courses and terms", key="comments_refresh"):
+                    cache["data"].clear()
+                    st.session_state.pop("comments_result", None)
+
+                def discover(key, loader):
+                    if key not in cache["data"]:
+                        cache["data"][key] = loader()
+                    return cache["data"][key]
 
                 access_mode = st.radio(
                     "Access level",
@@ -1096,19 +1317,20 @@ with comments_tab:
                 )
 
                 courses = []
+                listing_errors = []
 
                 if access_mode == "Instructor":
 
-                    courses = get_instructor_courses(
-                        comments_session,
-                        comments_api_base,
+                    courses = discover(
+                        ("instructor_courses",),
+                        lambda: get_instructor_courses(comments_session, comments_api_base),
                     )
 
                 else:
 
-                    manageable = get_manageable_accounts(
-                        comments_session,
-                        comments_api_base,
+                    manageable = discover(
+                        ("manageable_accounts",),
+                        lambda: get_manageable_accounts(comments_session, comments_api_base),
                     )
 
                     if not manageable:
@@ -1148,10 +1370,11 @@ with comments_tab:
                         if root_account_id:
 
                             terms = sorted(
-                                get_terms(
-                                    comments_session,
-                                    comments_api_base,
-                                    root_account_id,
+                                discover(
+                                    ("terms", root_account_id),
+                                    lambda: get_terms(
+                                        comments_session, comments_api_base, root_account_id
+                                    ),
                                 ),
                                 key=lambda term: term.get("start_at") or "",
                                 reverse=True,
@@ -1171,161 +1394,206 @@ with comments_tab:
 
                             if selected_account_ids and selected_term_ids:
 
-                                accounts = combine_account_scopes(
-                                    comments_session,
-                                    comments_api_base,
-                                    manageable_by_id,
-                                    selected_account_ids,
-                                    include_subaccounts,
+                                scope_key = (
+                                    "admin_courses", root_account_id,
+                                    tuple(sorted(selected_account_ids)),
+                                    include_subaccounts, tuple(sorted(selected_term_ids)),
                                 )
 
-                                courses, listing_errors = get_admin_courses(
-                                    comments_session,
-                                    comments_api_base,
-                                    accounts,
-                                    selected_term_ids,
-                                )
+                                def load_admin_scope():
+                                    accounts = combine_account_scopes(
+                                        comments_session, comments_api_base, manageable_by_id,
+                                        selected_account_ids, include_subaccounts,
+                                    )
+                                    return get_admin_courses(
+                                        comments_session, comments_api_base, accounts, selected_term_ids,
+                                    )
+
+                                courses, listing_errors = discover(scope_key, load_admin_scope)
 
                                 if listing_errors:
                                     with st.expander("Course listing errors"):
                                         st.dataframe(pd.DataFrame(listing_errors))
 
                                 st.success(f"Found {len(courses):,} courses.")
+
                 course_by_id = {str(course["id"]): course for course in courses}
 
                 if not course_by_id:
                     st.info("No courses found. Check your access level and selections.")
+                    st.session_state.pop("comments_result", None)
                 else:
-                    selected_course_id = st.selectbox(
-                        "Course",
-                        list(course_by_id),
-                        format_func=lambda course_id: (
-                            course_by_id[course_id].get("name") or course_id
-                        ),
+                    scope = st.radio(
+                        "Extraction scope",
+                        ["One course", "All courses in selected scope"],
+                        key="comments_scope",
+                        horizontal=True,
                     )
 
-                    assignments = paginated_get(
-                        comments_session,
-                        f"{comments_api_base}/courses/{selected_course_id}/assignments",
-                        params={"per_page": 100},
-                    )
-                    assignment_by_id = {
-                        str(assignment["id"]): assignment for assignment in assignments
-                    }
+                    def course_label(course_id):
+                        course = course_by_id[course_id]
+                        term = (course.get("term") or {}).get("name") or ""
+                        return f"{course.get('course_code') or course.get('name') or course_id} — {term} [{course_id}]"
 
-                    if not assignment_by_id:
-                        st.info("No assignments were found in the selected course.")
-                    else:
-                        selected_assignment_id = st.selectbox(
-                            "Assignment",
-                            list(assignment_by_id),
-                            format_func=lambda assignment_id: (
-                                assignment_by_id[assignment_id].get("name")
-                                or assignment_id
-                            ),
+                    if scope == "One course":
+                        selected_course_id = st.selectbox(
+                            "Course",
+                            sorted(course_by_id, key=course_label),
+                            format_func=course_label,
+                            key="comments_course",
                         )
+                        selected_courses = [course_by_id[selected_course_id]]
+                    else:
+                        selected_courses = list(course_by_id.values())
 
-                        if st.button("Pull comments"):
-                            enrollments = paginated_get(
-                                comments_session,
-                                f"{comments_api_base}/courses/{selected_course_id}/enrollments",
-                                params=[
-                                    ("type[]", "StudentEnrollment"),
-                                    ("per_page", 100),
-                                ],
-                            )
-                            student_names = [
-                                enrollment.get("user", {}).get("name")
-                                for enrollment in enrollments
-                                if enrollment.get("user", {}).get("name")
-                            ]
+                    # Bind results to the selected account/term/course and credential.
+                    # Never show a previous extraction after the scope/token changes.
+                    result_key = (
+                        hashlib.sha256(str(record["Token"]).encode()).hexdigest(),
+                        comments_api_base, institution_label, access_mode, scope,
+                        tuple(sorted(str(c["id"]) for c in selected_courses)),
+                    )
+                    saved = st.session_state.get("comments_result")
+                    if saved and saved["key"] != result_key:
+                        st.session_state.pop("comments_result", None)
 
-                            teacher_enrollments = paginated_get(
-                                comments_session,
-                                f"{comments_api_base}/courses/{selected_course_id}/enrollments",
-                                params=[
-                                    ("type[]", "TeacherEnrollment"),
-                                    ("per_page", 100),
-                                ],
+                    st.caption(
+                        f"{len(selected_courses):,} course(s) selected. "
+                        "All assignments will be checked; only comments found will be exported."
+                    )
+                    if st.button("Pull comments", key="comments_pull"):
+                        st.session_state.pop("comments_result", None)
+                        status = st.empty()
+                        progress = st.progress(0)
+                        comments, inventory, errors, diagnostics = extract_comment_rows(
+                            comments_session, comments_api_base, selected_courses,
+                            institution_label, status, progress,
+                        )
+                        status.empty()
+                        progress.empty()
+                        errors = pd.concat(
+                            [pd.DataFrame(listing_errors), errors], ignore_index=True
+                        )
+                        st.session_state.comments_result = {
+                            "key": result_key,
+                            "comments": comments,
+                            "inventory": inventory,
+                            "errors": errors,
+                            "diagnostics": diagnostics,
+                        }
+                        # Reset the result filters for a new extraction.
+                        st.session_state.pop("comments_result_course", None)
+                        st.session_state.pop("comments_result_assignment", None)
+
+                    saved = st.session_state.get("comments_result")
+                    if saved and saved["key"] == result_key:
+                        comments = saved["comments"]
+                        errors = saved["errors"]
+                        diagnostics = saved["diagnostics"]
+                        inventory = saved["inventory"]
+                        counts = diagnostics.set_index("Metric")["Count"]
+                        col1, col2, col3, col4 = st.columns(4)
+                        col1.metric("Assignments checked", int(counts["Assignments checked"]))
+                        col2.metric("With comments", int(counts["Assignments with comments"]))
+                        col3.metric("Without comments", int(counts["Assignments without comments"]))
+                        col4.metric("Comments extracted", len(comments))
+
+                        if not errors.empty:
+                            st.warning(
+                                f"{len(errors):,} extraction or roster errors occurred. "
+                                "Failed checks are not counted as assignments without comments."
                             )
-                            instructor_ids = {
-                                enrollment.get("user", {}).get("id")
-                                for enrollment in teacher_enrollments
+                            with st.expander("Extraction errors"):
+                                st.dataframe(errors, use_container_width=True)
+
+                        with st.expander("Extraction diagnostics"):
+                            st.dataframe(diagnostics, use_container_width=True)
+                            st.dataframe(inventory, use_container_width=True)
+
+                        if comments.empty:
+                            st.info("No comments were retrieved from the selected courses.")
+                        else:
+                            st.success(f"Retrieved {len(comments):,} comments.")
+                            # The filter choices are derived from extracted comments,
+                            # so empty assignments and courses are never offered here.
+                            result_course_ids = sorted(
+                                comments["Course ID"].unique(), key=course_label
+                            )
+                            chosen_course = st.selectbox(
+                                "Filter extracted comments by course",
+                                ["All"] + result_course_ids,
+                                format_func=lambda x: "All courses with comments" if x == "All" else course_label(x),
+                                key="comments_result_course",
+                            )
+                            filtered = comments
+                            if chosen_course != "All":
+                                filtered = filtered[filtered["Course ID"] == chosen_course]
+
+                            assignment_choices = {
+                                (row["Course ID"], row["Assignment ID"]):
+                                    f"{row['Course Code'] or row['Course']} — {row['Assignment']} [{row['Assignment ID']}]"
+                                for _, row in filtered.drop_duplicates(
+                                    ["Course ID", "Assignment ID"]
+                                ).iterrows()
                             }
-
-                            submissions = paginated_get(
-                                comments_session,
-                                f"{comments_api_base}/courses/{selected_course_id}/assignments/"
-                                f"{selected_assignment_id}/submissions",
-                                params=[
-                                    ("include[]", "submission_comments"),
-                                    ("student_ids[]", "all"),
-                                    ("per_page", 100),
-                                ],
+                            if (
+                                st.session_state.get("comments_result_assignment") is not None
+                                and st.session_state["comments_result_assignment"] not in assignment_choices
+                            ):
+                                st.session_state.pop("comments_result_assignment", None)
+                            chosen_assignment = st.selectbox(
+                                "Filter extracted comments by assignment",
+                                [None] + sorted(assignment_choices, key=assignment_choices.get),
+                                format_func=lambda x: "All assignments with comments" if x is None else assignment_choices[x],
+                                key="comments_result_assignment",
                             )
+                            if chosen_assignment is not None:
+                                cid, aid = chosen_assignment
+                                filtered = filtered[
+                                    (filtered["Course ID"] == cid) &
+                                    (filtered["Assignment ID"] == aid)
+                                ]
 
-                            rows: list[dict[str, Any]] = []
-                            for submission in submissions:
-                                for comment in submission.get(
-                                    "submission_comments",
-                                    [],
-                                ):
-                                    raw = comment.get("comment") or ""
-                                    cleaned = raw
+                            st.caption(f"Showing {len(filtered):,} comments. Raw and cleaned text may contain identifying information.")
+                            st.dataframe(filtered, use_container_width=True)
 
-                                    for name in student_names:
-                                        cleaned = re.sub(
-                                            re.escape(name),
-                                            "STUDENT",
-                                            cleaned,
-                                            flags=re.IGNORECASE,
-                                        )
-                                        for part in name.split():
-                                            cleaned = re.sub(
-                                                rf"\b{re.escape(part)}\b",
-                                                "STUDENT",
-                                                cleaned,
-                                                flags=re.IGNORECASE,
-                                            )
+                            # Protect CSV cells from spreadsheet formula execution.
+                            csv_frame = filtered.copy()
+                            for column in csv_frame.select_dtypes(include=["object", "string"]).columns:
+                                csv_frame[column] = csv_frame[column].map(
+                                    lambda value: "'" + value if isinstance(value, str)
+                                    and value.lstrip().startswith(("=", "+", "-", "@")) else value
+                                )
+                            st.download_button(
+                                "Download comments CSV",
+                                csv_frame.to_csv(index=False).encode("utf-8-sig"),
+                                file_name="canvas_comments.csv",
+                                mime="text/csv",
+                                key="comments_csv",
+                            )
+                            st.caption("Downloads reflect the current comment filters. Diagnostics cover the entire extraction.")
 
-                                    author_id = comment.get("author_id")
-                                    rows.append(
-                                        {
-                                            "student_id": submission.get("user_id"),
-                                            "author_id": author_id,
-                                            "role": (
-                                                "Instructor"
-                                                if author_id in instructor_ids
-                                                else "Student"
-                                            ),
-                                            "raw_comment": raw,
-                                            "cleaned_comment": cleaned,
-                                        }
-                                    )
-
-                            st.session_state.comments_df = pd.DataFrame(rows)
+                        sheets = {
+                            "Comments": filtered if not comments.empty else comments,
+                            "Diagnostics": diagnostics,
+                            "Assignment Inventory": inventory,
+                            "Errors": errors,
+                        }
+                        comments_excel = comments_excel_bytes(sheets)
+                        if comments_excel is not None:
+                            st.download_button(
+                                "Download comments Excel",
+                                comments_excel,
+                                file_name="canvas_comments.xlsx",
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                key="comments_xlsx",
+                            )
+                        else:
+                            st.caption("Install XlsxWriter to enable Excel download.")
 
         except Exception as exc:
+            st.session_state.pop("comments_result", None)
             st.error(f"Comments setup failed: {exc}")
-
-    if "comments_df" in st.session_state:
-        comments_df = st.session_state.comments_df
-        st.dataframe(comments_df, use_container_width=True)
-
-        st.download_button(
-            "Download comments CSV",
-            comments_df.to_csv(index=False).encode("utf-8-sig"),
-            file_name="canvas_comments.csv",
-            mime="text/csv",
-        )
-
-        comments_excel = safe_excel_bytes({"Comments": comments_df})
-        if comments_excel is not None:
-            st.download_button(
-                "Download comments Excel",
-                comments_excel,
-                file_name="canvas_comments.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            )
-        else:
-            st.caption("Install XlsxWriter to enable Excel download.")
+    else:
+        st.session_state.pop("comments_result", None)
+        st.session_state.pop("comments_discovery", None)

@@ -1088,11 +1088,113 @@ with comments_tab:
                 comments_session = build_session(str(record["Token"]))
                 comments_api_base = normalize_api_base(str(record["URL"]))
 
-                courses = get_instructor_courses(comments_session, comments_api_base)
+                access_mode = st.radio(
+    "Access level",
+    ["Instructor", "Administrator"],
+    key="comments_access_mode",
+    horizontal=True,
+)
+
+courses = []
+
+if access_mode == "Instructor":
+
+    courses = get_instructor_courses(
+        comments_session,
+        comments_api_base,
+    )
+
+else:
+
+    manageable = get_manageable_accounts(
+        comments_session,
+        comments_api_base,
+    )
+
+    if not manageable:
+        st.warning("No administrative accounts were found.")
+
+    else:
+
+        manageable_by_id = {
+            str(account["id"]): account
+            for account in manageable
+        }
+
+        root_account_id = detect_root_account_id(manageable)
+
+        if root_account_id is None:
+            root_account_id = st.text_input(
+                "Root account ID",
+                key="comments_root_account_id",
+            ).strip()
+
+        selected_account_ids = st.multiselect(
+            "Account scopes",
+            sorted(
+                manageable_by_id,
+                key=lambda x: manageable_by_id[x].get("name", "")
+            ),
+            format_func=lambda x: manageable_by_id[x].get("name", x),
+            key="comments_accounts",
+        )
+
+        include_subaccounts = st.checkbox(
+            "Include descendant subaccounts",
+            value=True,
+            key="comments_subaccounts",
+        )
+
+        if root_account_id:
+
+            terms = sorted(
+                get_terms(
+                    comments_session,
+                    comments_api_base,
+                    root_account_id,
+                ),
+                key=lambda term: term.get("start_at") or "",
+                reverse=True,
+            )
+
+            term_by_id = {
+                str(term["id"]): term
+                for term in terms
+            }
+
+            selected_term_ids = st.multiselect(
+                "Select terms",
+                list(term_by_id),
+                format_func=lambda x: term_by_id[x].get("name", x),
+                key="comments_terms",
+            )
+
+            if selected_account_ids and selected_term_ids:
+
+                accounts = combine_account_scopes(
+                    comments_session,
+                    comments_api_base,
+                    manageable_by_id,
+                    selected_account_ids,
+                    include_subaccounts,
+                )
+
+                courses, listing_errors = get_admin_courses(
+                    comments_session,
+                    comments_api_base,
+                    accounts,
+                    selected_term_ids,
+                )
+
+                if listing_errors:
+                    with st.expander("Course listing errors"):
+                        st.dataframe(pd.DataFrame(listing_errors))
+
+                st.success(f"Found {len(courses):,} courses.")
                 course_by_id = {str(course["id"]): course for course in courses}
 
                 if not course_by_id:
-                    st.info("No instructor courses were found for this token.")
+                    st.info("No courses found. Check your access level and selections.")
                 else:
                     selected_course_id = st.selectbox(
                         "Course",
@@ -1157,6 +1259,7 @@ with comments_tab:
                                 f"{selected_assignment_id}/submissions",
                                 params=[
                                     ("include[]", "submission_comments"),
+                                    ("student_ids[]", "all"),
                                     ("per_page", 100),
                                 ],
                             )
